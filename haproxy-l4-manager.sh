@@ -2,14 +2,15 @@
 [ -z "${BASH_VERSION:-}" ] && exec bash "$0" "$@"
 # ==============================================================================
 # haproxy-l4-manager (haman) — Interactive HAProxy L4 TCP Forwarder Manager
-# Features: Zero-copy splice-auto, automatic source-IP pinning across any
-#           tunnel/overlay interface, half-close timeout hardening, BBR + fq +
-#           ip_nonlocal_bind tuning, failover backends, PROXY protocol v2,
-#           Web Stats UI, live admin.sock telemetry, and atomic rollbacks.
+# Features: Named L4 TCP connections, instant single-key TUI, zero-copy
+#           splice-auto, automatic source-IP pinning, persistent per-connection
+#           stop/start/restart, live admin.sock + socket telemetry, half-close
+#           timeout hardening, BBR + fq + ip_nonlocal_bind tuning, failover
+#           backends, PROXY protocol v2, Web Stats UI, and atomic rollbacks.
 # ==============================================================================
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/Belboy47/haproxy-l4-manager/main/haproxy-l4-manager.sh"
 CFG="/etc/haproxy/haproxy.cfg"
 BACKUP_DIR="/etc/haproxy/backups"
@@ -38,9 +39,24 @@ require_root() {
   fi
 }
 
+# Read a single keypress immediately (no Enter needed). Empty/Enter/Esc returns "".
+read_key() {
+  local prompt="$1"
+  local key=""
+  printf "%b" "$prompt"
+  IFS= read -r -n 1 -s key || true
+  printf "\n"
+  # Treat Enter (\n or \r) and Escape (\x1b) as blank/back
+  if [[ -z "$key" || "$key" == $'\r' || "$key" == $'\n' || "$key" == $'\x1b' ]]; then
+    REPLY=""
+  else
+    REPLY="$key"
+  fi
+}
+
 pause() {
   echo ""
-  read -r -p "$(echo -e "${DIM}Press Enter to continue...${NC}")" _
+  read_key "${DIM}Press any key to continue...${NC}"
 }
 
 header() {
@@ -112,6 +128,28 @@ install_cli_binary() {
   echo -e "${GREEN}[+] CLI installed (${INSTALL_BIN} & haman).${NC}"
 }
 
+# Migrate legacy "# BEGIN PORT <port>" headers to "# BEGIN PORT <port> | <port>"
+migrate_port_names() {
+  [[ -f "$CFG" ]] || return 0
+  python3 - "$CFG" <<'PY'
+import re, sys
+cfg = sys.argv[1]
+lines = open(cfg).read().splitlines()
+out = []
+changed = False
+for l in lines:
+    m = re.match(r"^# BEGIN PORT (\d+)\s*$", l)
+    if m:
+        p = m.group(1)
+        out.append(f"# BEGIN PORT {p} | {p}")
+        changed = True
+    else:
+        out.append(l)
+if changed:
+    open(cfg, "w").write("\n".join(out) + "\n")
+PY
+}
+
 show_detected_interfaces() {
   echo -e "${BLUE}${BOLD}Detected tunnel & point-to-point interfaces:${NC}"
   python3 - <<'PY'
@@ -144,7 +182,6 @@ for line in out.splitlines():
                     remote_ip = hosts[0]
         except Exception:
             pass
-    # Only display interfaces that have a point-to-point peer or look like a private/tunnel link
     is_private = ipaddress.IPv4Address(local_ip).is_private or ipaddress.IPv4Address(local_ip).is_link_local
     if remote_ip or (is_private and not iface.startswith(("eth", "ens", "enp", "eno", "wlan"))):
         rows.append((iface, local_ip, remote_ip or "-"))
@@ -165,8 +202,54 @@ resolve_local_source_ip() {
   ip -4 route get "$dest_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true
 }
 
-list_managed_ports() {
-  grep -oE '^# BEGIN PORT [0-9]+' "$CFG" 2>/dev/null | awk '{print $4}' || true
+# Returns tab-separated lines: port\tname\ttarget\tsource\tstate\tproxyv2\tbackup
+parse_connections() {
+  [[ -f "$CFG" ]] || return 0
+  python3 - "$CFG" <<'PY'
+import re, sys
+cfg = sys.argv[1]
+lines = open(cfg).read().splitlines()
+in_blk = False
+port = name = target = src = backup = ""
+disabled = False
+pp = False
+
+for l in lines:
+    m = re.match(r"^# BEGIN PORT (\d+)(?:\s*\|\s*(.+))?$", l)
+    if m:
+        in_blk = True
+        port = m.group(1)
+        name = (m.group(2) or port).strip()
+        target = "-"
+        src = "auto"
+        backup = "none"
+        disabled = False
+        pp = False
+        continue
+    if in_blk and re.match(r"^# END PORT \d+\s*$", l):
+        state = "STOPPED" if disabled else "ACTIVE"
+        print(f"{port}\t{name}\t{target}\t{src}\t{state}\t{'on' if pp else 'off'}\t{backup}")
+        in_blk = False
+        continue
+    if not in_blk:
+        continue
+    s = l.strip()
+    if s == "disabled":
+        disabled = True
+    elif s.startswith("server "):
+        parts = s.split()
+        if len(parts) >= 3:
+            if s.endswith(" backup"):
+                backup = parts[2]
+            else:
+                target = parts[2]
+                if "source" in parts:
+                    idx = parts.index("source")
+                    if idx + 1 < len(parts):
+                        src = parts[idx + 1]
+                if "send-proxy-v2" in parts:
+                    pp = True
+PY
 }
 
 # ------------------------------------------------------------------------------
@@ -203,6 +286,7 @@ EOF
   # Preserve existing managed port blocks and web stats block when updating
   local existing_blocks=""
   if [[ -f "$CFG" ]] && grep -q "^# BEGIN PORT " "$CFG"; then
+    migrate_port_names
     existing_blocks="$(awk '/^# BEGIN (PORT |WEBSTATS)/{flag=1} flag{print} /^# END (PORT |WEBSTATS)/{flag=0}' "$CFG")"
   fi
 
@@ -236,7 +320,7 @@ EOF
 
   if [[ -n "$existing_blocks" ]]; then
     printf "\n%s\n" "$existing_blocks" >> "$CFG"
-    echo -e "${YELLOW}[*] Preserved existing port forward blocks.${NC}"
+    echo -e "${YELLOW}[*] Preserved and migrated existing connections.${NC}"
   fi
 
   haproxy -c -f "$CFG"
@@ -249,7 +333,7 @@ EOF
 }
 
 # ------------------------------------------------------------------------------
-# 2. Add Port Forward
+# 2. Add Connection
 # ------------------------------------------------------------------------------
 check_iptables_dnat() {
   local port="$1"
@@ -273,36 +357,52 @@ check_iptables_dnat() {
   fi
 }
 
-add_port_forward() {
+add_connection() {
   if ! is_installed; then
     echo -e "${YELLOW}[!] HAProxy is not initialized yet. Run option 1 first.${NC}"
     return
   fi
 
-  header "Add Port Forward"
+  header "Add Connection"
   show_detected_interfaces
   echo ""
   echo -e "${DIM}Leave any prompt blank and press Enter to go back one step.${NC}"
   echo ""
 
-  local step=1 lport="" dip="" srcip=""
+  local step=1 cname="" lport="" dip="" srcip=""
   while true; do
     if (( step == 1 )); then
-      read -r -p "Port (e.g. 8443): " lport
-      [[ -z "$lport" ]] && return 0
-      if ! [[ "$lport" =~ ^[0-9]+$ ]] || (( lport < 1 || lport > 65535 )); then
-        echo -e "${RED}[!] Invalid port number.${NC}"
+      read -r -p "Connection name (e.g. edge-eu-1): " cname
+      [[ -z "$cname" ]] && return 0
+      cname="$(echo "$cname" | sed 's/|/-/g; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+      if [[ -z "$cname" ]]; then
+        echo -e "${RED}[!] Invalid name.${NC}"
         continue
       fi
-      if grep -q "^# BEGIN PORT ${lport}$" "$CFG"; then
-        echo -e "${RED}[!] Port ${lport} already exists. Remove it first or edit in Optional Features.${NC}"
+      if parse_connections | awk -F'\t' -v n="$cname" '$2==n{found=1} END{exit !found}'; then
+        echo -e "${RED}[!] A connection named '${cname}' already exists.${NC}"
         continue
       fi
       step=2
     elif (( step == 2 )); then
-      read -r -p "Remote destination IP (port ${lport}): " dip
-      if [[ -z "$dip" ]]; then
+      read -r -p "Port for '${cname}' (e.g. 8443): " lport
+      if [[ -z "$lport" ]]; then
         step=1
+        continue
+      fi
+      if ! [[ "$lport" =~ ^[0-9]+$ ]] || (( lport < 1 || lport > 65535 )); then
+        echo -e "${RED}[!] Invalid port number.${NC}"
+        continue
+      fi
+      if grep -qE "^# BEGIN PORT ${lport}(\s|\$)" "$CFG"; then
+        echo -e "${RED}[!] Port ${lport} is already configured. Manage it in Manage Connections.${NC}"
+        continue
+      fi
+      step=3
+    elif (( step == 3 )); then
+      read -r -p "Remote destination IP for '${cname}' (port ${lport}): " dip
+      if [[ -z "$dip" ]]; then
+        step=2
         continue
       fi
       break
@@ -311,7 +411,6 @@ add_port_forward() {
 
   check_iptables_dnat "$lport"
 
-  # Auto-pin local source IP matching the route to the destination IP
   srcip="$(resolve_local_source_ip "$dip")"
   local src_opt=""
   if [[ -n "$srcip" ]]; then
@@ -327,7 +426,7 @@ add_port_forward() {
 
   {
     echo ""
-    echo "# BEGIN PORT ${lport}"
+    echo "# BEGIN PORT ${lport} | ${cname}"
     echo "frontend ft_${lport}"
     echo "    bind *:${lport}"
     echo "    default_backend bk_${lport}"
@@ -338,65 +437,26 @@ add_port_forward() {
   } >> "$CFG"
 
   if validate_and_reload "$tmp_bak"; then
-    echo -e "${GREEN}[+] Forwarding *:${lport} -> ${dip}:${lport}${src_opt}${NC}"
+    echo -e "${GREEN}[+] Added '${cname}': *:${lport} -> ${dip}:${lport}${src_opt}${NC}"
   fi
   rm -f "$tmp_bak"
 }
 
 # ------------------------------------------------------------------------------
-# 3. Remove Port Forward
+# 3. Manage Connections (Per-Connection Operations)
 # ------------------------------------------------------------------------------
-remove_port_forward() {
-  if ! is_installed; then
-    echo -e "${YELLOW}[!] HAProxy is not initialized.${NC}"; return
-  fi
-  header "Remove Port Forward"
-  local ports
-  ports="$(list_managed_ports)"
-  if [[ -z "$ports" ]]; then
-    echo "No managed ports configured."
-    return
-  fi
-  echo -e "${BLUE}Configured ports:${NC}"
-  echo "$ports" | sed 's/^/  • /'
-  echo ""
-  read -r -p "Port to remove (Enter to go back): " lport
-  [[ -z "$lport" ]] && return 0
-  if ! grep -q "^# BEGIN PORT ${lport}$" "$CFG"; then
-    echo -e "${RED}[!] Port ${lport} not found.${NC}"; return
-  fi
+conn_live_stats() {
+  local port="$1" cname="$2" target="$3"
+  local dport="${target##*:}"
+  header "Live Status · ${cname} (port ${port})"
 
-  local tmp_bak="/tmp/haproxy.cfg.predel.$$"
-  cp "$CFG" "$tmp_bak"
-  backup_cfg
-  sed -i "/^# BEGIN PORT ${lport}$/,/^# END PORT ${lport}$/d" "$CFG"
-  validate_and_reload "$tmp_bak"
-  rm -f "$tmp_bak"
-}
-
-# ------------------------------------------------------------------------------
-# 4. Live Status & Traffic Stats
-# ------------------------------------------------------------------------------
-show_status() {
-  header "Live Status & Stats"
-  if ! systemctl is-active --quiet haproxy; then
-    echo -e "${RED}[!] haproxy.service is NOT running.${NC}"
-    return
-  fi
-
-  ps -eo pid,etime,pcpu,pmem,rss,args | awk '/\/usr\/sbin\/haproxy/ && !/awk/ {printf "PID %-7s  uptime=%-10s  CPU=%-5s  RAM=%.1f MiB\n", $1, $2, $3"%", $5/1024}'
-  echo ""
-
-  if [[ ! -S "$SOCK" ]]; then
-    echo -e "${YELLOW}[!] Admin socket ${SOCK} not found.${NC}"
-    return
-  fi
-
-  python3 - "$SOCK" <<'PY'
+  if [[ -S "$SOCK" ]]; then
+    python3 - "$SOCK" "$port" <<'PY'
 import socket, sys
+sock, port = sys.argv[1], sys.argv[2]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(3.0)
-s.connect(sys.argv[1])
+s.connect(sock)
 s.sendall(b"show stat\n")
 data = b""
 while True:
@@ -405,13 +465,12 @@ while True:
     data += c
 s.close()
 
-print(f"{'PORT':<8} {'SERVER':<10} {'STATUS':<7} {'ACTIVE':>7} {'PEAK':>7} {'TOTAL':>9} {'IN(MiB)':>9} {'OUT(MiB)':>9} {'ECON':>6} {'CHECK':<8}")
-print("─" * 88)
+print(f"{'SERVER':<12} {'STATUS':<8} {'ACTIVE':>7} {'PEAK':>7} {'TOTAL':>9} {'IN(MiB)':>9} {'OUT(MiB)':>9} {'ECON':>6} {'CHECK':<8}")
+print("─" * 82)
 rows = 0
 for line in data.decode(errors="ignore").splitlines():
-    if line.startswith("bk_") and ",BACKEND," not in line:
+    if line.startswith(f"bk_{port},") and ",BACKEND," not in line:
         c = line.split(",")
-        port = c[0].replace("bk_", "")
         srv = c[1]
         st = c[17]
         scur = c[4] or "0"
@@ -421,15 +480,420 @@ for line in data.decode(errors="ignore").splitlines():
         bout_mb = int(c[9] or 0) / 1048576.0
         econ = c[13] or "0"
         chk = c[36] or "-"
-        print(f"{port:<8} {srv:<10} {st:<7} {scur:>7} {smax:>7} {stot:>9} {bin_mb:>9.1f} {bout_mb:>9.1f} {econ:>6} {chk:<8}")
+        print(f"{srv:<12} {st:<8} {scur:>7} {smax:>7} {stot:>9} {bin_mb:>9.1f} {bout_mb:>9.1f} {econ:>6} {chk:<8}")
         rows += 1
 if rows == 0:
-    print("(no port forwards configured yet)")
+    print("(no live stats — connection may be stopped)")
 PY
+  else
+    echo -e "${YELLOW}[!] Admin socket ${SOCK} not found.${NC}"
+  fi
+
+  echo ""
+  echo -e "${BLUE}${BOLD}Kernel TCP Socket States:${NC}"
+  echo -n "  Frontend (:${port}): "
+  ss -tan sport = :"$port" 2>/dev/null | awk 'NR>1{s[$1]++} END{if(length(s)==0) printf "(none)"; else for(k in s) printf "%s=%d ", k, s[k]; print ""}'
+  echo -n "  Backend  (:${dport}): "
+  ss -tan dport = :"$dport" 2>/dev/null | awk 'NR>1{s[$1]++} END{if(length(s)==0) printf "(none)"; else for(k in s) printf "%s=%d ", k, s[k]; print ""}'
+}
+
+conn_toggle_stop_start() {
+  local port="$1" cname="$2" cur_state="$3"
+  local tmp_bak="/tmp/haproxy.cfg.tog.$$"
+  cp "$CFG" "$tmp_bak"
+  backup_cfg
+
+  python3 - "$CFG" "$port" "$cur_state" <<'PY'
+import re, sys
+cfg, port, cur_state = sys.argv[1:4]
+lines = open(cfg).read().splitlines()
+in_blk = False
+in_fe = False
+out = []
+for l in lines:
+    if re.match(rf"^# BEGIN PORT {port}(\s|$)", l):
+        in_blk = True
+    if in_blk and re.match(rf"^# END PORT {port}\s*$", l):
+        in_blk = False
+        in_fe = False
+    if in_blk and l.strip() == f"frontend ft_{port}":
+        in_fe = True
+        out.append(l)
+        if cur_state == "ACTIVE":
+            out.append("    disabled")
+        continue
+    if in_blk and in_fe and l.strip() == "disabled":
+        continue
+    if in_blk and l.strip().startswith("backend "):
+        in_fe = False
+    out.append(l)
+open(cfg, "w").write("\n".join(out) + "\n")
+PY
+
+  if validate_and_reload "$tmp_bak"; then
+    if [[ "$cur_state" == "ACTIVE" ]]; then
+      echo -e "${YELLOW}[*] Stopped '${cname}' (port ${port}) — persists across reboots.${NC}"
+    else
+      echo -e "${GREEN}[+] Started '${cname}' (port ${port}).${NC}"
+    fi
+  fi
+  rm -f "$tmp_bak"
+}
+
+conn_restart() {
+  local port="$1" cname="$2" cur_state="$3"
+  if [[ "$cur_state" == "STOPPED" ]]; then
+    conn_toggle_stop_start "$port" "$cname" "STOPPED"
+    return
+  fi
+  if [[ -S "$SOCK" ]]; then
+    python3 - "$SOCK" "$port" <<'PY'
+import socket, sys
+sock, port = sys.argv[1], sys.argv[2]
+def cmd(c):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    s.connect(sock)
+    s.sendall((c + "\n").encode())
+    out = b""
+    while True:
+        ch = s.recv(4096)
+        if not ch: break
+        out += ch
+    s.close()
+    return out.decode(errors="ignore")
+try:
+    for line in cmd("show stat").splitlines():
+        if line.startswith(f"bk_{port},") and ",BACKEND," not in line:
+            srv = line.split(",")[1]
+            cmd(f"shutdown sessions server bk_{port}/{srv}")
+except Exception:
+    pass
+PY
+  fi
+  systemctl reload haproxy
+  echo -e "${GREEN}[+] Restarted '${cname}' (port ${port}) and recycled active sessions.${NC}"
+}
+
+conn_rename() {
+  local port="$1" cname="$2"
+  header "Rename · ${cname}"
+  read -r -p "New name (Enter to go back): " new_name
+  [[ -z "$new_name" ]] && return 0
+  new_name="$(echo "$new_name" | sed 's/|/-/g; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+  [[ -z "$new_name" ]] && { echo -e "${RED}[!] Invalid name.${NC}"; return; }
+
+  local tmp_bak="/tmp/haproxy.cfg.ren.$$"
+  cp "$CFG" "$tmp_bak"
+  backup_cfg
+  python3 - "$CFG" "$port" "$new_name" <<'PY'
+import re, sys
+cfg, port, new_name = sys.argv[1:4]
+lines = open(cfg).read().splitlines()
+out = [f"# BEGIN PORT {port} | {new_name}" if re.match(rf"^# BEGIN PORT {port}(\s|$)", l) else l for l in lines]
+open(cfg, "w").write("\n".join(out) + "\n")
+PY
+  if validate_and_reload "$tmp_bak"; then
+    echo -e "${GREEN}[+] Renamed port ${port} to '${new_name}'.${NC}"
+  fi
+  rm -f "$tmp_bak"
+}
+
+conn_manage_failover() {
+  local port="$1" cname="$2"
+  header "Failover Backup · ${cname}"
+  read -r -p "Backup IP (or 'remove' to clear, Enter to go back): " bip
+  [[ -z "$bip" ]] && return 0
+
+  local bport="$port" bsrc=""
+  if [[ "${bip,,}" != "remove" ]]; then
+    read -r -p "Backup port [${port}]: " bport_in
+    bport="${bport_in:-$port}"
+    bsrc="$(resolve_local_source_ip "$bip")"
+  fi
+
+  local tmp_bak="/tmp/haproxy.cfg.fo.$$"
+  cp "$CFG" "$tmp_bak"
+  backup_cfg
+  python3 - "$CFG" "$port" "$bip" "$bport" "$bsrc" <<'PY'
+import re, sys
+cfg, port, bip, bport, bsrc = sys.argv[1:6]
+lines = open(cfg).read().splitlines()
+in_blk = False
+out = []
+for l in lines:
+    if re.match(rf"^# BEGIN PORT {port}(\s|$)", l):
+        in_blk = True
+    if in_blk and l.strip().startswith("server ") and l.strip().endswith(" backup"):
+        continue
+    if re.match(rf"^# END PORT {port}\s*$", l):
+        if bip.lower() != "remove":
+            src_opt = f" source {bsrc}" if bsrc else ""
+            out.append(f"    server backup_1 {bip}:{bport}{src_opt} check inter 5s fall 3 rise 2 backup")
+        in_blk = False
+    out.append(l)
+open(cfg, "w").write("\n".join(out) + "\n")
+PY
+  validate_and_reload "$tmp_bak"
+  rm -f "$tmp_bak"
+}
+
+conn_edit_dest_port() {
+  local port="$1" cname="$2"
+  header "Custom Destination Port · ${cname}"
+  read -r -p "New destination port (Enter to go back): " dport
+  [[ -z "$dport" ]] && return 0
+  if ! [[ "$dport" =~ ^[0-9]+$ ]] || (( dport < 1 || dport > 65535 )); then
+    echo -e "${RED}[!] Invalid port.${NC}"; return
+  fi
+
+  local tmp_bak="/tmp/haproxy.cfg.dp.$$"
+  cp "$CFG" "$tmp_bak"
+  backup_cfg
+  python3 - "$CFG" "$port" "$dport" <<'PY'
+import re, sys
+cfg, port, dport = sys.argv[1:4]
+lines = open(cfg).read().splitlines()
+in_blk = False
+out = []
+for l in lines:
+    if re.match(rf"^# BEGIN PORT {port}(\s|$)", l): in_blk = True
+    if in_blk and l.strip().startswith("server ") and not l.strip().endswith(" backup"):
+        l = re.sub(r"(\s+server\s+\S+\s+[^:\s]+:)\d+", rf"\g<1>{dport}", l)
+    if re.match(rf"^# END PORT {port}\s*$", l): in_blk = False
+    out.append(l)
+open(cfg, "w").write("\n".join(out) + "\n")
+PY
+  validate_and_reload "$tmp_bak"
+  rm -f "$tmp_bak"
+}
+
+conn_toggle_proxy_v2() {
+  local port="$1" cname="$2"
+  local tmp_bak="/tmp/haproxy.cfg.pp.$$"
+  cp "$CFG" "$tmp_bak"
+  backup_cfg
+  python3 - "$CFG" "$port" <<'PY'
+import re, sys
+cfg, port = sys.argv[1], sys.argv[2]
+lines = open(cfg).read().splitlines()
+in_blk = False
+out = []
+action = None
+for l in lines:
+    if re.match(rf"^# BEGIN PORT {port}(\s|$)", l): in_blk = True
+    if in_blk and l.strip().startswith("server "):
+        if " send-proxy-v2" in l:
+            l = l.replace(" send-proxy-v2", "")
+            action = "DISABLED"
+        else:
+            l = l.replace(" check ", " send-proxy-v2 check ")
+            action = "ENABLED"
+    if re.match(rf"^# END PORT {port}\s*$", l): in_blk = False
+    out.append(l)
+open(cfg, "w").write("\n".join(out) + "\n")
+print(f"PROXY protocol v2 {action} on port {port}.")
+PY
+  validate_and_reload "$tmp_bak"
+  rm -f "$tmp_bak"
+}
+
+conn_edit_source_ip() {
+  local port="$1" cname="$2"
+  header "Source IP Pinning · ${cname}"
+  show_detected_interfaces
+  echo ""
+  read -r -p "Local source IP (or 'auto' to unpin, Enter to go back): " srcip
+  [[ -z "$srcip" ]] && return 0
+
+  local tmp_bak="/tmp/haproxy.cfg.src.$$"
+  cp "$CFG" "$tmp_bak"
+  backup_cfg
+  python3 - "$CFG" "$port" "$srcip" <<'PY'
+import re, sys
+cfg, port, srcip = sys.argv[1:4]
+lines = open(cfg).read().splitlines()
+in_blk = False
+out = []
+for l in lines:
+    if re.match(rf"^# BEGIN PORT {port}(\s|$)", l): in_blk = True
+    if in_blk and l.strip().startswith("server "):
+        l = re.sub(r"\s+source\s+\S+", "", l)
+        if srcip.lower() != "auto":
+            l = l.replace(" check ", f" source {srcip} check ")
+    if re.match(rf"^# END PORT {port}\s*$", l): in_blk = False
+    out.append(l)
+open(cfg, "w").write("\n".join(out) + "\n")
+PY
+  validate_and_reload "$tmp_bak"
+  rm -f "$tmp_bak"
+}
+
+conn_remove() {
+  local port="$1" cname="$2"
+  read -r -p "Remove connection '${cname}' (port ${port})? [y/N]: " ans
+  [[ "${ans,,}" != "y" ]] && return 1
+  local tmp_bak="/tmp/haproxy.cfg.predel.$$"
+  cp "$CFG" "$tmp_bak"
+  backup_cfg
+  sed -i -E "/^# BEGIN PORT ${port}(\s|$)/,/^# END PORT ${port}$/d" "$CFG"
+  validate_and_reload "$tmp_bak"
+  rm -f "$tmp_bak"
+  return 0
+}
+
+manage_single_connection() {
+  local port="$1"
+  while true; do
+    clear 2>/dev/null || true
+    local info
+    info="$(parse_connections | awk -F'\t' -v p="$port" '$1==p{print; exit}')"
+    [[ -z "$info" ]] && return 0
+    IFS=$'\t' read -r _p cname target src state pp backup <<< "$info"
+
+    local st_badge="${GREEN}${BOLD}ACTIVE${NC}"
+    local toggle_label="Stop Connection"
+    if [[ "$state" == "STOPPED" ]]; then
+      st_badge="${RED}${BOLD}STOPPED${NC}"
+      toggle_label="Start Connection"
+    fi
+
+    echo -e "${CYAN}${BOLD}══════════════════════════════════════════════════${NC}"
+    echo -e "  ${WHITE}${cname}${NC}  ${DIM}(port ${port})${NC}"
+    echo -e "${CYAN}${BOLD}══════════════════════════════════════════════════${NC}"
+    echo -e "  State: ${st_badge}  ${DIM}│${NC}  Target: ${WHITE}${target}${NC}"
+    echo -e "  Source: ${CYAN}${src}${NC}  ${DIM}│${NC}  PROXY v2: ${WHITE}${pp}${NC}  ${DIM}│${NC}  Backup: ${WHITE}${backup}${NC}"
+    echo ""
+    echo -e "  ${YELLOW}1)${NC} Live Status & Stats"
+    echo -e "  ${YELLOW}2)${NC} ${toggle_label}"
+    echo -e "  ${YELLOW}3)${NC} Restart Connection"
+    echo ""
+    echo -e "  ${YELLOW}4)${NC} Rename Connection"
+    echo -e "  ${YELLOW}5)${NC} Failover Backup Server"
+    echo -e "  ${YELLOW}6)${NC} Custom Destination Port"
+    echo -e "  ${YELLOW}7)${NC} PROXY Protocol v2"
+    echo -e "  ${YELLOW}8)${NC} Source IP Pinning"
+    echo ""
+    echo -e "  ${RED}9)${NC} Remove Connection"
+    echo -e "  ${DIM}0) Back  (or press Enter)${NC}"
+    echo ""
+    read_key "${CYAN}Select [0-9]: ${NC}"
+    case "$REPLY" in
+      1) conn_live_stats "$port" "$cname" "$target"; pause ;;
+      2) conn_toggle_stop_start "$port" "$cname" "$state"; pause ;;
+      3) conn_restart "$port" "$cname" "$state"; pause ;;
+      4) conn_rename "$port" "$cname"; pause ;;
+      5) conn_manage_failover "$port" "$cname"; pause ;;
+      6) conn_edit_dest_port "$port" "$cname"; pause ;;
+      7) conn_toggle_proxy_v2 "$port" "$cname"; pause ;;
+      8) conn_edit_source_ip "$port" "$cname"; pause ;;
+      9) if conn_remove "$port" "$cname"; then pause; return 0; fi ;;
+      0|"") return 0 ;;
+      *) echo -e "${RED}Invalid choice.${NC}"; sleep 0.6 ;;
+    esac
+  done
+}
+
+manage_connections_menu() {
+  if ! is_installed; then
+    echo -e "${YELLOW}[!] HAProxy is not initialized yet. Run option 1 first.${NC}"
+    pause
+    return
+  fi
+
+  while true; do
+    clear 2>/dev/null || true
+    header "Manage Connections"
+
+    local -a ports=() names=() targets=() states=()
+    while IFS=$'\t' read -r p n t _s st _pp _bk; do
+      [[ -z "$p" ]] && continue
+      ports+=("$p")
+      names+=("$n")
+      targets+=("$t")
+      states+=("$st")
+    done < <(parse_connections)
+
+    local count="${#ports[@]}"
+    if (( count == 0 )); then
+      echo "  No connections configured yet."
+      pause
+      return 0
+    fi
+
+    local live_map=""
+    if [[ -S "$SOCK" ]]; then
+      live_map="$(python3 - "$SOCK" <<'PY'
+import socket, sys
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    s.connect(sys.argv[1])
+    s.sendall(b"show stat\n")
+    d = b""
+    while True:
+        c = s.recv(4096)
+        if not c: break
+        d += c
+    s.close()
+    for l in d.decode(errors="ignore").splitlines():
+        if l.startswith("bk_") and ",BACKEND," not in l:
+            c = l.split(",")
+            print(f"{c[0][3:]}\t{c[17]}\t{c[4] or '0'}")
+except Exception:
+    pass
+PY
+)"
+    fi
+
+    printf "  ${DIM}%-4s %-18s %-7s %-21s %-9s %s${NC}\n" "#" "NAME" "PORT" "TARGET" "STATE" "ACTIVE"
+    echo -e "  ${DIM}────────────────────────────────────────────────────────────────────${NC}"
+    local i
+    for (( i=0; i<count; i++ )); do
+      local idx=$((i + 1))
+      local p="${ports[$i]}" n="${names[$i]}" t="${targets[$i]}" st="${states[$i]}"
+      local live_st="$st" scur="0" badge=""
+      if [[ "$st" == "STOPPED" ]]; then
+        badge="${RED}STOPPED${NC}"
+      else
+        local lm
+        lm="$(echo "$live_map" | awk -F'\t' -v p="$p" '$1==p{print $2"\t"$3; exit}')"
+        if [[ -n "$lm" ]]; then
+          live_st="${lm%%$'\t'*}"
+          scur="${lm#*$'\t'}"
+        fi
+        if [[ "$live_st" == "UP" ]]; then
+          badge="${GREEN}UP${NC}     "
+        else
+          badge="${YELLOW}${live_st}${NC}"
+        fi
+      fi
+      printf "  ${YELLOW}%-4s${NC} ${WHITE}%-18s${NC} %-7s %-21s %b   %s\n" "${idx})" "$n" "$p" "$t" "$badge" "$scur"
+    done
+
+    echo ""
+    echo -e "  ${DIM}0) Back  (or press Enter)${NC}"
+    echo ""
+    local pick=""
+    if (( count <= 9 )); then
+      read_key "${CYAN}Select connection [1-${count}, 0=Back]: ${NC}"
+      pick="$REPLY"
+    else
+      read -r -p "$(echo -e "${CYAN}Select connection [1-${count}, Enter=Back]: ${NC}")" pick
+    fi
+
+    [[ -z "$pick" || "$pick" == "0" ]] && return 0
+    if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= count )); then
+      manage_single_connection "${ports[$((pick - 1))]}"
+    else
+      echo -e "${RED}Invalid selection.${NC}"
+      sleep 0.6
+    fi
+  done
 }
 
 # ------------------------------------------------------------------------------
-# 5. Optional Features
+# 4. Optional Features (Global)
 # ------------------------------------------------------------------------------
 toggle_web_stats() {
   header "Web Stats Dashboard"
@@ -490,200 +954,32 @@ toggle_bbr() {
   fi
 }
 
-manage_failover() {
-  header "Failover Backup Server"
-  local ports
-  ports="$(list_managed_ports)"
-  [[ -z "$ports" ]] && { echo "No managed ports configured."; return; }
-  echo "$ports" | sed 's/^/  • /'
-  echo ""
-  read -r -p "Port to configure failover on (Enter to go back): " lport
-  [[ -z "$lport" ]] && return 0
-  grep -q "^# BEGIN PORT ${lport}$" "$CFG" || { echo -e "${RED}[!] Port not found.${NC}"; return; }
-
-  read -r -p "Backup IP (or type 'remove' to clear backup, Enter to go back): " bip
-  [[ -z "$bip" ]] && return 0
-
-  local bport="$lport"
-  local bsrc=""
-  if [[ "${bip,,}" != "remove" ]]; then
-    read -r -p "Backup port [${lport}]: " bport_in
-    bport="${bport_in:-$lport}"
-    bsrc="$(resolve_local_source_ip "$bip")"
-  fi
-
-  local tmp_bak="/tmp/haproxy.cfg.fo.$$"
-  cp "$CFG" "$tmp_bak"
-  backup_cfg
-  python3 - "$CFG" "$lport" "$bip" "$bport" "$bsrc" <<'PY'
-import sys
-cfg, port, bip, bport, bsrc = sys.argv[1:6]
-lines = open(cfg).read().splitlines()
-in_blk = False
-out = []
-for l in lines:
-    if l == f"# BEGIN PORT {port}":
-        in_blk = True
-    if in_blk and l.strip().startswith("server ") and l.strip().endswith(" backup"):
-        continue
-    if l == f"# END PORT {port}":
-        if bip.lower() != "remove":
-            src_opt = f" source {bsrc}" if bsrc else ""
-            out.append(f"    server backup_1 {bip}:{bport}{src_opt} check inter 5s fall 3 rise 2 backup")
-        in_blk = False
-    out.append(l)
-open(cfg, "w").write("\n".join(out) + "\n")
-PY
-  validate_and_reload "$tmp_bak"
-  rm -f "$tmp_bak"
-}
-
-edit_backend_port() {
-  header "Custom Destination Port"
-  local ports
-  ports="$(list_managed_ports)"
-  [[ -z "$ports" ]] && { echo "No managed ports configured."; return; }
-  echo "$ports" | sed 's/^/  • /'
-  echo ""
-  read -r -p "Local listen port to edit (Enter to go back): " lport
-  [[ -z "$lport" ]] && return 0
-  grep -q "^# BEGIN PORT ${lport}$" "$CFG" || { echo -e "${RED}[!] Port not found.${NC}"; return; }
-
-  read -r -p "New destination port (Enter to go back): " dport
-  [[ -z "$dport" ]] && return 0
-  if ! [[ "$dport" =~ ^[0-9]+$ ]] || (( dport < 1 || dport > 65535 )); then
-    echo -e "${RED}[!] Invalid port.${NC}"; return
-  fi
-
-  local tmp_bak="/tmp/haproxy.cfg.dp.$$"
-  cp "$CFG" "$tmp_bak"
-  backup_cfg
-  python3 - "$CFG" "$lport" "$dport" <<'PY'
-import re, sys
-cfg, port, dport = sys.argv[1:4]
-lines = open(cfg).read().splitlines()
-in_blk = False
-out = []
-for l in lines:
-    if l == f"# BEGIN PORT {port}": in_blk = True
-    if in_blk and l.strip().startswith("server ") and not l.strip().endswith(" backup"):
-        l = re.sub(r"(\s+server\s+\S+\s+[^:\s]+:)\d+", rf"\g<1>{dport}", l)
-    if l == f"# END PORT {port}": in_blk = False
-    out.append(l)
-open(cfg, "w").write("\n".join(out) + "\n")
-PY
-  validate_and_reload "$tmp_bak"
-  rm -f "$tmp_bak"
-}
-
-toggle_proxy_protocol() {
-  header "PROXY Protocol v2"
-  local ports
-  ports="$(list_managed_ports)"
-  [[ -z "$ports" ]] && { echo "No managed ports configured."; return; }
-  echo "$ports" | sed 's/^/  • /'
-  echo ""
-  read -r -p "Port to toggle send-proxy-v2 on (Enter to go back): " lport
-  [[ -z "$lport" ]] && return 0
-  grep -q "^# BEGIN PORT ${lport}$" "$CFG" || { echo -e "${RED}[!] Port not found.${NC}"; return; }
-
-  local tmp_bak="/tmp/haproxy.cfg.pp.$$"
-  cp "$CFG" "$tmp_bak"
-  backup_cfg
-  python3 - "$CFG" "$lport" <<'PY'
-import sys
-cfg, port = sys.argv[1], sys.argv[2]
-lines = open(cfg).read().splitlines()
-in_blk = False
-out = []
-action = None
-for l in lines:
-    if l == f"# BEGIN PORT {port}": in_blk = True
-    if in_blk and l.strip().startswith("server "):
-        if " send-proxy-v2" in l:
-            l = l.replace(" send-proxy-v2", "")
-            action = "DISABLED"
-        else:
-            l = l.replace(" check ", " send-proxy-v2 check ")
-            action = "ENABLED"
-    if l == f"# END PORT {port}": in_blk = False
-    out.append(l)
-open(cfg, "w").write("\n".join(out) + "\n")
-print(f"PROXY protocol v2 {action} on port {port}.")
-PY
-  validate_and_reload "$tmp_bak"
-  rm -f "$tmp_bak"
-}
-
-edit_source_ip() {
-  header "Source IP Pinning Override"
-  local ports
-  ports="$(list_managed_ports)"
-  [[ -z "$ports" ]] && { echo "No managed ports configured."; return; }
-  echo "$ports" | sed 's/^/  • /'
-  echo ""
-  read -r -p "Port to edit source IP on (Enter to go back): " lport
-  [[ -z "$lport" ]] && return 0
-  grep -q "^# BEGIN PORT ${lport}$" "$CFG" || { echo -e "${RED}[!] Port not found.${NC}"; return; }
-
-  read -r -p "Local source IP (or 'auto' to unpin, Enter to go back): " srcip
-  [[ -z "$srcip" ]] && return 0
-
-  local tmp_bak="/tmp/haproxy.cfg.src.$$"
-  cp "$CFG" "$tmp_bak"
-  backup_cfg
-  python3 - "$CFG" "$lport" "$srcip" <<'PY'
-import re, sys
-cfg, port, srcip = sys.argv[1:4]
-lines = open(cfg).read().splitlines()
-in_blk = False
-out = []
-for l in lines:
-    if l == f"# BEGIN PORT {port}": in_blk = True
-    if in_blk and l.strip().startswith("server "):
-        l = re.sub(r"\s+source\s+\S+", "", l)
-        if srcip.lower() != "auto":
-            l = l.replace(" check ", f" source {srcip} check ")
-    if l == f"# END PORT {port}": in_blk = False
-    out.append(l)
-open(cfg, "w").write("\n".join(out) + "\n")
-PY
-  validate_and_reload "$tmp_bak"
-  rm -f "$tmp_bak"
-}
-
 features_menu() {
   if ! is_installed; then
-    echo -e "${YELLOW}[!] Run option 1 (Install & Update) first.${NC}"; return
+    echo -e "${YELLOW}[!] Run option 1 (Install & Update) first.${NC}"
+    pause
+    return
   fi
   while true; do
+    clear 2>/dev/null || true
     header "Optional Features"
     echo -e "  ${YELLOW}1)${NC} Web Stats Dashboard"
     echo -e "  ${YELLOW}2)${NC} BBR & TCP Sysctl Tuning"
     echo ""
-    echo -e "  ${YELLOW}3)${NC} Failover Backup Server"
-    echo -e "  ${YELLOW}4)${NC} Custom Destination Port"
-    echo -e "  ${YELLOW}5)${NC} PROXY Protocol v2"
-    echo -e "  ${YELLOW}6)${NC} Source IP Pinning Override"
-    echo ""
     echo -e "  ${DIM}0) Back  (or press Enter)${NC}"
     echo ""
-    read -r -p "Select [0-6]: " fc
-    case "$fc" in
+    read_key "${CYAN}Select [0-2]: ${NC}"
+    case "$REPLY" in
       1) toggle_web_stats; pause ;;
       2) toggle_bbr; pause ;;
-      3) manage_failover; pause ;;
-      4) edit_backend_port; pause ;;
-      5) toggle_proxy_protocol; pause ;;
-      6) edit_source_ip; pause ;;
       0|"") return 0 ;;
-      *) echo -e "${RED}Invalid choice.${NC}"; sleep 1 ;;
+      *) echo -e "${RED}Invalid choice.${NC}"; sleep 0.6 ;;
     esac
   done
 }
 
 # ------------------------------------------------------------------------------
-# 6. Listeners & Logs
+# 5. Listeners & Logs
 # ------------------------------------------------------------------------------
 view_logs() {
   header "Active Listeners"
@@ -693,11 +989,12 @@ view_logs() {
 }
 
 # ------------------------------------------------------------------------------
-# 7. Backup & Restore
+# 6. Backup & Restore
 # ------------------------------------------------------------------------------
 backup_restore_menu() {
   mkdir -p "$BACKUP_DIR"
   while true; do
+    clear 2>/dev/null || true
     header "Backup & Restore"
     ls -lt "$BACKUP_DIR" | head -n 10
     echo ""
@@ -706,8 +1003,8 @@ backup_restore_menu() {
     echo ""
     echo -e "  ${DIM}0) Back  (or press Enter)${NC}"
     echo ""
-    read -r -p "Select [0-2]: " bc
-    case "$bc" in
+    read_key "${CYAN}Select [0-2]: ${NC}"
+    case "$REPLY" in
       1)
         backup_cfg
         echo -e "${GREEN}[+] Backup saved to ${BACKUP_DIR}.${NC}"
@@ -728,13 +1025,13 @@ backup_restore_menu() {
         pause
         ;;
       0|"") return 0 ;;
-      *) echo -e "${RED}Invalid choice.${NC}"; sleep 1 ;;
+      *) echo -e "${RED}Invalid choice.${NC}"; sleep 0.6 ;;
     esac
   done
 }
 
 # ------------------------------------------------------------------------------
-# 8. Stop & Uninstall
+# 7. Stop & Uninstall
 # ------------------------------------------------------------------------------
 uninstall_haproxy() {
   header "Stop & Uninstall"
@@ -758,12 +1055,8 @@ uninstall_haproxy() {
 require_root
 while true; do
   clear 2>/dev/null || true
-  st_raw="stopped"
   st_badge="${RED}${BOLD}stopped${NC}"
-  if systemctl is-active --quiet haproxy 2>/dev/null; then
-    st_raw="running"
-    st_badge="${GREEN}${BOLD}running${NC}"
-  fi
+  systemctl is-active --quiet haproxy 2>/dev/null && st_badge="${GREEN}${BOLD}running${NC}"
   pcount=0
   [[ -f "$CFG" ]] && pcount="$(grep -c '^# BEGIN PORT ' "$CFG" 2>/dev/null || true)"
   bbr_raw="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo off)"
@@ -776,32 +1069,30 @@ while true; do
   echo -e "${CYAN}${BOLD}══════════════════════════════════════════════════${NC}"
   echo -e "  ${WHITE}haproxy-l4-manager${NC} ${MAGENTA}v${VERSION}${NC}  ${DIM}(haman)${NC}"
   echo -e "${CYAN}${BOLD}══════════════════════════════════════════════════${NC}"
-  echo -e "  Service: ${st_badge}  ${DIM}│${NC}  Ports: ${WHITE}${pcount}${NC}  ${DIM}│${NC}  TCP: ${bbr_badge}"
+  echo -e "  Service: ${st_badge}  ${DIM}│${NC}  Connections: ${WHITE}${pcount}${NC}  ${DIM}│${NC}  TCP: ${bbr_badge}"
   echo ""
   echo -e "  ${YELLOW}1)${NC} Install & Update"
   echo ""
-  echo -e "  ${YELLOW}2)${NC} Add Port Forward"
-  echo -e "  ${YELLOW}3)${NC} Remove Port Forward"
-  echo -e "  ${YELLOW}4)${NC} Live Status & Stats"
+  echo -e "  ${YELLOW}2)${NC} Add Connection"
+  echo -e "  ${YELLOW}3)${NC} Manage Connections"
   echo ""
-  echo -e "  ${YELLOW}5)${NC} Optional Features"
-  echo -e "  ${YELLOW}6)${NC} Listeners & Logs"
-  echo -e "  ${YELLOW}7)${NC} Backup & Restore"
+  echo -e "  ${YELLOW}4)${NC} Optional Features"
+  echo -e "  ${YELLOW}5)${NC} Listeners & Logs"
+  echo -e "  ${YELLOW}6)${NC} Backup & Restore"
   echo ""
-  echo -e "  ${RED}8)${NC} Stop & Uninstall"
+  echo -e "  ${RED}7)${NC} Stop & Uninstall"
   echo -e "  ${DIM}0) Exit${NC}"
   echo ""
-  read -r -p "$(echo -e "${CYAN}Select [0-8]: ${NC}")" choice
-  case "$choice" in
+  read_key "${CYAN}Select [0-7]: ${NC}"
+  case "$REPLY" in
     1) install_and_update; pause ;;
-    2) add_port_forward; pause ;;
-    3) remove_port_forward; pause ;;
-    4) show_status; pause ;;
-    5) features_menu ;;
-    6) view_logs; pause ;;
-    7) backup_restore_menu ;;
-    8) uninstall_haproxy; pause ;;
-    0) exit 0 ;;
-    *) echo -e "${RED}Invalid choice.${NC}"; sleep 1 ;;
+    2) add_connection; pause ;;
+    3) manage_connections_menu ;;
+    4) features_menu ;;
+    5) view_logs; pause ;;
+    6) backup_restore_menu ;;
+    7) uninstall_haproxy; pause ;;
+    0|"") exit 0 ;;
+    *) echo -e "${RED}Invalid choice.${NC}"; sleep 0.6 ;;
   esac
 done

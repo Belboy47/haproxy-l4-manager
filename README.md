@@ -4,19 +4,12 @@ An interactive, zero-dependency Bash CLI for managing **HAProxy Layer-4 (`mode t
 
 ## Features
 
-- **Zero-copy L4 forwarding**: Configures `mode tcp`, `option splice-auto`, `option tcpka`, and automatic CPU thread scaling (`nbthread $(nproc)`).
-- **One-step Install & Update**: Installs/updates HAProxy and the CLI (`haproxy-l4-manager` + `haman` alias), enables BBR + `fq` + `ip_nonlocal_bind` automatically, and preserves existing port blocks.
+- **Named connections & unified management**: Name every L4 connection on creation (legacy unnamed configs auto-migrate using the port number), then select any connection in **Manage Connections** to view live HAProxy + kernel socket stats, persistently stop/start (survives reboots via HAProxy `disabled`), restart/recycle sessions, rename, configure failover backups, set a custom destination port, toggle PROXY protocol v2, override source-IP pinning, or remove it.
+- **Instant single-key TUI**: Press menu numbers directly without hitting Enter; press Enter/Esc/`0` to step back.
+- **One-step Install & Update**: Installs/updates HAProxy and the CLI (`haproxy-l4-manager` + `haman` alias), enables BBR + `fq` + `ip_nonlocal_bind` automatically, and preserves/migrates existing connections.
 - **Automatic source-IP pinning**: Detects local-to-remote IP pairs across any tunnel or point-to-point interface and automatically pins the matching local source IP for every added forward.
 - **Half-close socket hardening**: Sets `timeout client-fin 30s` and `timeout server-fin 30s` alongside `timeout tunnel 1h`, preventing `CLOSE-WAIT` / `FIN-WAIT-2` socket accumulation when backend services restart.
 - **Safe zero-downtime reloads**: Every change is backed up to `/etc/haproxy/backups/`, validated with `haproxy -c -f`, and rolled back automatically if validation fails.
-- **Live Unix-socket telemetry**: Queries `/run/haproxy/admin.sock` directly for per-port active/peak/total connections, RX/TX MiB, connection errors, and health check status.
-- **Optional Features submenu**:
-  - Password-protected Web Stats Dashboard (`/stats`)
-  - BBR & TCP sysctl tuning preset (`/etc/sysctl.d/99-haproxy-l4-manager.conf`)
-  - Active/backup failover server management
-  - Custom destination port override
-  - Per-port PROXY protocol v2 (`send-proxy-v2`) toggle
-  - Per-port source IP pinning override
 
 ## Quick Start
 
