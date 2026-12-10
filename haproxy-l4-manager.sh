@@ -11,7 +11,7 @@
 # ==============================================================================
 set -euo pipefail
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 REPO_RAW_URL="https://raw.githubusercontent.com/Belboy47/haproxy-l4-manager/main/haproxy-l4-manager.sh"
 CFG="/etc/haproxy/haproxy.cfg"
 STATE_FILE="/etc/haproxy/.haproxy-l4-manager.state"
@@ -316,6 +316,7 @@ import re, sys
 cfg = sys.argv[1]
 lines = open(cfg).read().splitlines()
 in_blk = False
+entries = []
 port = name = target = src = backup = ""
 disabled = False
 pp = False
@@ -334,7 +335,7 @@ for l in lines:
         continue
     if in_blk and re.match(r"^# END PORT \d+\s*$", l):
         state = "STOPPED" if disabled else "ACTIVE"
-        print(f"{port}\t{name}\t{target}\t{src}\t{state}\t{'on' if pp else 'off'}\t{backup}")
+        entries.append((int(port), f"{port}\t{name}\t{target}\t{src}\t{state}\t{'on' if pp else 'off'}\t{backup}"))
         in_blk = False
         continue
     if not in_blk:
@@ -355,6 +356,9 @@ for l in lines:
                         src = parts[idx + 1]
                 if "send-proxy-v2" in parts:
                     pp = True
+
+for _, row in sorted(entries, key=lambda x: x[0]):
+    print(row)
 PY
 }
 
@@ -454,6 +458,56 @@ check_iptables_dnat() {
   fi
 }
 
+get_default_remote_ip() {
+  python3 - <<'PY'
+import ipaddress, re, subprocess
+try:
+    out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, stderr=subprocess.DEVNULL)
+    for line in out.splitlines():
+        m = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\S+)(?:\s+peer\s+(\S+))?", line)
+        if not m: continue
+        iface, local_cidr, peer_cidr = m.group(1), m.group(2), m.group(3)
+        if iface == "lo" or iface.startswith(("docker", "br-", "veth")): continue
+        local_ip = local_cidr.split("/")[0]
+        if peer_cidr:
+            print(peer_cidr.split("/")[0]); raise SystemExit(0)
+        net = ipaddress.IPv4Interface(local_cidr)
+        if net.network.prefixlen == 30:
+            hosts = [str(h) for h in net.network.hosts() if str(h) != local_ip]
+            if hosts: print(hosts[0]); raise SystemExit(0)
+        elif net.network.prefixlen == 31:
+            hosts = [str(h) for h in net.network if str(h) != local_ip]
+            if hosts: print(hosts[0]); raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
+print("127.0.0.1")
+PY
+}
+
+get_default_conn_name() {
+  local idx=1
+  while parse_connections | awk -F'\t' -v n="conn-${idx}" '$2==n{found=1} END{exit !found}'; do
+    idx=$((idx + 1))
+  done
+  echo "conn-${idx}"
+}
+
+get_default_port() {
+  local last_port
+  last_port="$(parse_connections | awk -F'\t' 'END{print $1}')"
+  local cand=8443
+  if [[ -n "$last_port" && "$last_port" =~ ^[0-9]+$ ]] && (( last_port < 65535 )); then
+    cand=$((last_port + 1))
+  fi
+  while grep -qE "^# BEGIN PORT ${cand}(\s|\$)" "$CFG" 2>/dev/null; do
+    cand=$((cand + 1))
+    (( cand > 65535 )) && cand=8443
+  done
+  echo "$cand"
+}
+
 add_connection() {
   if ! is_installed; then
     echo -e "${YELLOW}[!] HAProxy is not initialized yet. Run option 1 first.${NC}"
@@ -463,47 +517,59 @@ add_connection() {
   header "Add Connection"
   show_detected_interfaces
   echo ""
-  echo -e "${DIM}Leave any prompt blank and press Enter to go back one step.${NC}"
+  echo -e "${DIM}Press Enter to accept the default in parentheses, or type 'q' to cancel.${NC}"
   echo ""
 
-  local step=1 cname="" lport="" dip="" srcip=""
+  local def_name def_port def_ip
+  def_name="$(get_default_conn_name)"
+  def_port="$(get_default_port)"
+  def_ip="$(get_default_remote_ip)"
+
+  local cname="" lport="" dip="" srcip=""
   while true; do
-    if (( step == 1 )); then
-      read -r -p "Connection name (e.g. edge-eu-1): " cname
-      [[ -z "$cname" ]] && return 0
-      cname="$(echo "$cname" | sed 's/|/-/g; s/^[[:space:]]*//; s/[[:space:]]*$//')"
-      if [[ -z "$cname" ]]; then
-        echo -e "${RED}[!] Invalid name.${NC}"
-        continue
-      fi
-      if parse_connections | awk -F'\t' -v n="$cname" '$2==n{found=1} END{exit !found}'; then
-        echo -e "${RED}[!] A connection named '${cname}' already exists.${NC}"
-        continue
-      fi
-      step=2
-    elif (( step == 2 )); then
-      read -r -p "Port for '${cname}' (e.g. 8443): " lport
-      if [[ -z "$lport" ]]; then
-        step=1
-        continue
-      fi
-      if ! [[ "$lport" =~ ^[0-9]+$ ]] || (( lport < 1 || lport > 65535 )); then
-        echo -e "${RED}[!] Invalid port number.${NC}"
-        continue
-      fi
-      if grep -qE "^# BEGIN PORT ${lport}(\s|\$)" "$CFG"; then
-        echo -e "${RED}[!] Port ${lport} is already configured. Manage it in Manage Connections.${NC}"
-        continue
-      fi
-      step=3
-    elif (( step == 3 )); then
-      read -r -p "Remote destination IP for '${cname}' (port ${lport}): " dip
-      if [[ -z "$dip" ]]; then
-        step=2
-        continue
-      fi
-      break
+    read -r -p "Connection name (${def_name}): " cname
+    [[ "${cname,,}" == "q" ]] && return 0
+    cname="${cname:-$def_name}"
+    cname="$(echo "$cname" | sed 's/|/-/g; s/^[[:space:]]*//; s/[[:space:]]*$//')"
+    if [[ -z "$cname" ]]; then
+      echo -e "${RED}[!] Invalid name.${NC}"
+      continue
     fi
+    if parse_connections | awk -F'\t' -v n="$cname" '$2==n{found=1} END{exit !found}'; then
+      echo -e "${RED}[!] A connection named '${cname}' already exists.${NC}"
+      continue
+    fi
+    break
+  done
+
+  if [[ "$cname" =~ ^[0-9]+$ ]] && (( cname >= 1 && cname <= 65535 )) && ! grep -qE "^# BEGIN PORT ${cname}(\s|\$)" "$CFG" 2>/dev/null; then
+    def_port="$cname"
+  fi
+
+  while true; do
+    read -r -p "Port for '${cname}' (${def_port}): " lport
+    [[ "${lport,,}" == "q" ]] && return 0
+    lport="${lport:-$def_port}"
+    if ! [[ "$lport" =~ ^[0-9]+$ ]] || (( lport < 1 || lport > 65535 )); then
+      echo -e "${RED}[!] Invalid port number.${NC}"
+      continue
+    fi
+    if grep -qE "^# BEGIN PORT ${lport}(\s|\$)" "$CFG"; then
+      echo -e "${RED}[!] Port ${lport} is already configured. Manage it in Manage Connections.${NC}"
+      continue
+    fi
+    break
+  done
+
+  while true; do
+    read -r -p "Remote destination IP for '${cname}' (${def_ip}): " dip
+    [[ "${dip,,}" == "q" ]] && return 0
+    dip="${dip:-$def_ip}"
+    if [[ -z "$dip" ]]; then
+      echo -e "${RED}[!] Invalid IP address.${NC}"
+      continue
+    fi
+    break
   done
 
   check_iptables_dnat "$lport"

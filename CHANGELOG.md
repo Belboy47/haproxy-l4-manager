@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.1 — 2026-12-10
+
+- **Default values in `Add Connection`**: Every prompt (`Connection name`, `Port`, `Remote destination IP`) now displays a smart default in parentheses `(default)`—pressing Enter accepts that default instead of stepping back (type `q` to cancel). If the connection name is a valid unused port number, it is automatically pre-filled as the default port.
+- **Ascending numeric sort in `Manage Connections`**: Connections are now always listed in ascending port order (lowest to highest).
+
 ## v1.3.0 — 2026-12-10
 
 - **Automatic relaunch after update**: `Install & Update` now syncs the CLI first and immediately `exec`s into the newly downloaded version (`--post-update`) so any new defaults apply in one step and you land directly on the updated menu without exiting and re-running.
