@@ -5,20 +5,27 @@
 # Features: Named L4 TCP connections, instant single-key TUI, zero-copy
 #           splice-auto, automatic source-IP pinning, persistent per-connection
 #           stop/start/restart, live admin.sock + socket telemetry, half-close
-#           timeout hardening, BBR + fq + ip_nonlocal_bind tuning, failover
-#           backends, PROXY protocol v2, Web Stats UI, and atomic rollbacks.
+#           timeout hardening, BBR + fq + ip_nonlocal_bind tuning, smart
+#           default-vs-custom config upgrades, seamless self-update relaunch,
+#           failover backends, PROXY protocol v2, Web Stats UI, and rollbacks.
 # ==============================================================================
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/Belboy47/haproxy-l4-manager/main/haproxy-l4-manager.sh"
 CFG="/etc/haproxy/haproxy.cfg"
+STATE_FILE="/etc/haproxy/.haproxy-l4-manager.state"
 BACKUP_DIR="/etc/haproxy/backups"
 SOCK="/run/haproxy/admin.sock"
 LIMITS_DROPIN="/etc/systemd/system/haproxy.service.d/limits.conf"
 SYSCTL_FILE="/etc/sysctl.d/99-haproxy-l4-manager.conf"
 INSTALL_BIN="/usr/local/bin/haproxy-l4-manager"
 ALIAS_BIN="/usr/local/bin/haman"
+
+# Built-in defaults (updated automatically on upgrade unless customized by user)
+DEFAULT_MAXCONN="32768"
+DEFAULT_TUNNEL="1h"
+DEFAULT_FIN="30s"
 
 # Semantic color palette
 RED='\033[0;31m'
@@ -46,7 +53,6 @@ read_key() {
   printf "%b" "$prompt"
   IFS= read -r -n 1 -s key || true
   printf "\n"
-  # Treat Enter (\n or \r) and Escape (\x1b) as blank/back
   if [[ -z "$key" || "$key" == $'\r' || "$key" == $'\n' || "$key" == $'\x1b' ]]; then
     REPLY=""
   else
@@ -92,6 +98,98 @@ is_installed() {
   command -v haproxy >/dev/null 2>&1 && [[ -f "$CFG" ]] && grep -q "haproxy-l4-manager managed" "$CFG" 2>/dev/null
 }
 
+# ------------------------------------------------------------------------------
+# Smart Tuning State (distinguishes untouched defaults from custom overrides)
+# ------------------------------------------------------------------------------
+load_tuning_state() {
+  MAXCONN_MODE="default"
+  MAXCONN_VAL="$DEFAULT_MAXCONN"
+  TUNNEL_MODE="default"
+  TUNNEL_VAL="$DEFAULT_TUNNEL"
+  FIN_MODE="default"
+  FIN_VAL="$DEFAULT_FIN"
+
+  if [[ -f "$STATE_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$STATE_FILE" || true
+  elif [[ -f "$CFG" ]]; then
+    # First migration from an older version without state file: infer from existing cfg
+    local cur_mc cur_tn cur_fn
+    cur_mc="$(awk '$1=="maxconn"{print $2; exit}' "$CFG" 2>/dev/null || true)"
+    cur_tn="$(awk '$1=="timeout" && $2=="tunnel"{print $3; exit}' "$CFG" 2>/dev/null || true)"
+    cur_fn="$(awk '$1=="timeout" && $2=="client-fin"{print $3; exit}' "$CFG" 2>/dev/null || true)"
+    if [[ -n "$cur_mc" && "$cur_mc" != "$DEFAULT_MAXCONN" ]]; then
+      MAXCONN_MODE="custom"; MAXCONN_VAL="$cur_mc"
+    fi
+    if [[ -n "$cur_tn" && "$cur_tn" != "$DEFAULT_TUNNEL" ]]; then
+      TUNNEL_MODE="custom"; TUNNEL_VAL="$cur_tn"
+    fi
+    if [[ -n "$cur_fn" && "$cur_fn" != "$DEFAULT_FIN" ]]; then
+      FIN_MODE="custom"; FIN_VAL="$cur_fn"
+    fi
+  fi
+
+  # Always sync default-mode parameters to current release defaults
+  [[ "$MAXCONN_MODE" == "default" ]] && MAXCONN_VAL="$DEFAULT_MAXCONN"
+  [[ "$TUNNEL_MODE" == "default" ]] && TUNNEL_VAL="$DEFAULT_TUNNEL"
+  [[ "$FIN_MODE" == "default" ]] && FIN_VAL="$DEFAULT_FIN"
+}
+
+save_tuning_state() {
+  mkdir -p "$(dirname "$STATE_FILE")"
+  cat > "$STATE_FILE" <<EOF
+MAXCONN_MODE="${MAXCONN_MODE}"
+MAXCONN_VAL="${MAXCONN_VAL}"
+TUNNEL_MODE="${TUNNEL_MODE}"
+TUNNEL_VAL="${TUNNEL_VAL}"
+FIN_MODE="${FIN_MODE}"
+FIN_VAL="${FIN_VAL}"
+EOF
+}
+
+write_managed_cfg() {
+  local threads
+  threads="$(nproc)"
+
+  local existing_blocks=""
+  if [[ -f "$CFG" ]] && grep -qE "^# BEGIN (PORT |WEBSTATS)" "$CFG"; then
+    migrate_port_names
+    existing_blocks="$(awk '/^# BEGIN (PORT |WEBSTATS)/{flag=1} flag{print} /^# END (PORT |WEBSTATS)/{flag=0}' "$CFG")"
+  fi
+
+  cat > "$CFG" <<EOF
+# haproxy-l4-manager managed configuration
+global
+    log /dev/log local0 warning
+    chroot /var/lib/haproxy
+    stats socket ${SOCK} mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+    nbthread ${threads}
+    maxconn ${MAXCONN_VAL}
+
+defaults
+    log     global
+    mode    tcp
+    option  dontlognull
+    option  splice-auto
+    option  tcpka
+    retries 2
+    timeout connect    5s
+    timeout client     5m
+    timeout server     5m
+    timeout client-fin ${FIN_VAL}
+    timeout server-fin ${FIN_VAL}
+    timeout tunnel     ${TUNNEL_VAL}
+EOF
+
+  if [[ -n "$existing_blocks" ]]; then
+    printf "\n%s\n" "$existing_blocks" >> "$CFG"
+  fi
+}
+
 apply_bbr_sysctl() {
   mkdir -p "$(dirname "$SYSCTL_FILE")"
   cat > "$SYSCTL_FILE" <<'EOF'
@@ -106,16 +204,23 @@ EOF
   sysctl --system >/dev/null 2>&1 || sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
 }
 
+# Downloads latest script if reachable; sets CLI_UPDATED=1 if installed binary changed.
 install_cli_binary() {
   local src_script="$1"
   local tmp_dl="/tmp/haproxy-l4-manager.dl.$$"
+  CLI_UPDATED=0
+  local old_hash="" new_hash=""
+  [[ -f "$INSTALL_BIN" ]] && old_hash="$(sha256sum "$INSTALL_BIN" | awk '{print $1}')"
+
   if command -v curl >/dev/null 2>&1; then
     if curl -fsSL --max-time 8 "$REPO_RAW_URL" -o "$tmp_dl" 2>/dev/null && grep -q "haproxy-l4-manager" "$tmp_dl" && bash -n "$tmp_dl" 2>/dev/null; then
       cp "$tmp_dl" "$INSTALL_BIN"
       chmod +x "$INSTALL_BIN"
       ln -sf "$INSTALL_BIN" "$ALIAS_BIN"
       rm -f "$tmp_dl"
-      echo -e "${GREEN}[+] CLI updated to latest release (${INSTALL_BIN} & haman).${NC}"
+      new_hash="$(sha256sum "$INSTALL_BIN" | awk '{print $1}')"
+      [[ "$new_hash" != "$old_hash" ]] && CLI_UPDATED=1
+      echo -e "${GREEN}[+] CLI synced to latest release (${INSTALL_BIN} & haman).${NC}"
       return 0
     fi
     rm -f "$tmp_dl"
@@ -123,6 +228,7 @@ install_cli_binary() {
   if [[ -f "$src_script" && "$(realpath "$src_script" 2>/dev/null || echo "$src_script")" != "$INSTALL_BIN" ]]; then
     cp "$src_script" "$INSTALL_BIN"
     chmod +x "$INSTALL_BIN"
+    CLI_UPDATED=1
   fi
   ln -sf "$INSTALL_BIN" "$ALIAS_BIN"
   echo -e "${GREEN}[+] CLI installed (${INSTALL_BIN} & haman).${NC}"
@@ -253,83 +359,74 @@ PY
 }
 
 # ------------------------------------------------------------------------------
-# 1. Install & Update
+# 1. Install & Update (zero-prompt, smart defaults, auto-relaunch on update)
 # ------------------------------------------------------------------------------
 install_and_update() {
+  local post_update="${1:-}"
   header "Install & Update"
+
+  # Sync CLI first so any new release defaults/logic apply immediately in one step
+  if [[ "$post_update" != "--post-update" ]]; then
+    install_cli_binary "$0"
+    local new_ver
+    new_ver="$(grep -m1 '^VERSION=' "$INSTALL_BIN" 2>/dev/null | cut -d'"' -f2 || echo "$VERSION")"
+    if [[ "$CLI_UPDATED" == "1" || "$new_ver" != "$VERSION" ]]; then
+      echo -e "${CYAN}[*] Switching to haproxy-l4-manager v${new_ver} to finish update...${NC}"
+      sleep 0.6
+      exec "$INSTALL_BIN" --post-update
+    fi
+  fi
+
+  local first_install=0
+  is_installed || first_install=1
+
   backup_cfg
+  load_tuning_state
 
-  echo -e "${BLUE}[*] Installing/updating haproxy and python3...${NC}"
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq haproxy python3
+  if (( first_install == 1 )); then
+    echo -e "${BLUE}[*] Installing haproxy and python3...${NC}"
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq haproxy python3
+  else
+    echo -e "${BLUE}[*] Checking packages and applying updates...${NC}"
+    if ! command -v haproxy >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq haproxy python3
+    fi
+  fi
 
-  echo -e "${BLUE}[*] Configuring systemd FD limit (LimitNOFILE=65536)...${NC}"
+  local limits_changed=0
   mkdir -p "$(dirname "$LIMITS_DROPIN")"
-  cat > "$LIMITS_DROPIN" <<'EOF'
+  if [[ ! -f "$LIMITS_DROPIN" ]] || ! grep -q '^LimitNOFILE=65536$' "$LIMITS_DROPIN" 2>/dev/null; then
+    cat > "$LIMITS_DROPIN" <<'EOF'
 [Service]
 LimitNOFILE=65536
 EOF
+    limits_changed=1
+  fi
 
-  echo -e "${BLUE}[*] Applying BBR + fq + ip_nonlocal_bind sysctl tuning...${NC}"
   apply_bbr_sysctl
+  save_tuning_state
 
-  local threads
-  threads="$(nproc)"
-  echo -e "${DIM}Press Enter to accept defaults.${NC}"
-  read -r -p "Max concurrent connections [32768]: " maxconn
-  maxconn="${maxconn:-32768}"
-  read -r -p "Idle tunnel timeout [1h]: " ttunnel
-  ttunnel="${ttunnel:-1h}"
-  read -r -p "Half-closed socket timeout [30s]: " tfin
-  tfin="${tfin:-30s}"
-
-  # Preserve existing managed port blocks and web stats block when updating
-  local existing_blocks=""
-  if [[ -f "$CFG" ]] && grep -q "^# BEGIN PORT " "$CFG"; then
-    migrate_port_names
-    existing_blocks="$(awk '/^# BEGIN (PORT |WEBSTATS)/{flag=1} flag{print} /^# END (PORT |WEBSTATS)/{flag=0}' "$CFG")"
-  fi
-
-  cat > "$CFG" <<EOF
-# haproxy-l4-manager managed configuration
-global
-    log /dev/log local0 warning
-    chroot /var/lib/haproxy
-    stats socket ${SOCK} mode 660 level admin expose-fd listeners
-    stats timeout 30s
-    user haproxy
-    group haproxy
-    daemon
-    nbthread ${threads}
-    maxconn ${maxconn}
-
-defaults
-    log     global
-    mode    tcp
-    option  dontlognull
-    option  splice-auto
-    option  tcpka
-    retries 2
-    timeout connect    5s
-    timeout client     5m
-    timeout server     5m
-    timeout client-fin ${tfin}
-    timeout server-fin ${tfin}
-    timeout tunnel     ${ttunnel}
-EOF
-
-  if [[ -n "$existing_blocks" ]]; then
-    printf "\n%s\n" "$existing_blocks" >> "$CFG"
-    echo -e "${YELLOW}[*] Preserved and migrated existing connections.${NC}"
-  fi
+  local pre_hash="" post_hash=""
+  [[ -f "$CFG" ]] && pre_hash="$(sha256sum "$CFG" | awk '{print $1}')"
+  write_managed_cfg
+  post_hash="$(sha256sum "$CFG" | awk '{print $1}')"
 
   haproxy -c -f "$CFG"
   systemctl daemon-reload
-  systemctl enable --now haproxy
-  systemctl restart haproxy
+  systemctl enable --now haproxy >/dev/null 2>&1 || true
 
-  install_cli_binary "$0"
-  echo -e "${GREEN}[+] Ready — nbthread=${threads}, maxconn=${maxconn}, fin=${tfin}, BBR=on.${NC}"
+  if (( first_install == 1 || limits_changed == 1 )); then
+    systemctl restart haproxy
+  elif [[ "$pre_hash" != "$post_hash" ]]; then
+    systemctl reload haproxy
+    echo -e "${GREEN}[+] Applied updated defaults/config (zero-downtime reload).${NC}"
+  else
+    echo -e "${DIM}[*] HAProxy config already up to date (no reload needed).${NC}"
+  fi
+
+  echo -e "${GREEN}[+] Ready (v${VERSION}) — maxconn=${MAXCONN_VAL} (${MAXCONN_MODE}), tunnel=${TUNNEL_VAL} (${TUNNEL_MODE}), fin=${FIN_VAL} (${FIN_MODE}), BBR=on.${NC}"
 }
 
 # ------------------------------------------------------------------------------
@@ -954,6 +1051,82 @@ toggle_bbr() {
   fi
 }
 
+edit_tuning_params() {
+  while true; do
+    clear 2>/dev/null || true
+    load_tuning_state
+    header "HAProxy Tuning Parameters"
+    echo -e "  ${DIM}Parameters marked 'default' update automatically on new releases.${NC}"
+    echo -e "  ${DIM}Parameters marked 'custom' are preserved across updates.${NC}"
+    echo ""
+    echo -e "  ${YELLOW}1)${NC} Max Connections         : ${WHITE}${MAXCONN_VAL}${NC}  ${DIM}(${MAXCONN_MODE}, default: ${DEFAULT_MAXCONN})${NC}"
+    echo -e "  ${YELLOW}2)${NC} Idle Tunnel Timeout     : ${WHITE}${TUNNEL_VAL}${NC}  ${DIM}(${TUNNEL_MODE}, default: ${DEFAULT_TUNNEL})${NC}"
+    echo -e "  ${YELLOW}3)${NC} Half-Close Fin Timeout  : ${WHITE}${FIN_VAL}${NC}  ${DIM}(${FIN_MODE}, default: ${DEFAULT_FIN})${NC}"
+    echo ""
+    echo -e "  ${YELLOW}4)${NC} Reset All to Defaults"
+    echo -e "  ${DIM}0) Back  (or press Enter)${NC}"
+    echo ""
+    read_key "${CYAN}Select [0-4]: ${NC}"
+
+    local changed=0 val=""
+    case "$REPLY" in
+      1)
+        read -r -p "New maxconn (or 'default', Enter to go back): " val
+        [[ -z "$val" ]] && continue
+        if [[ "${val,,}" == "default" ]]; then
+          MAXCONN_MODE="default"; MAXCONN_VAL="$DEFAULT_MAXCONN"; changed=1
+        elif [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 100 && val <= 1000000 )); then
+          MAXCONN_MODE="custom"; MAXCONN_VAL="$val"; changed=1
+        else
+          echo -e "${RED}[!] Invalid value.${NC}"; pause; continue
+        fi
+        ;;
+      2)
+        read -r -p "New timeout tunnel e.g. 30m, 1h, 2h (or 'default', Enter to go back): " val
+        [[ -z "$val" ]] && continue
+        if [[ "${val,,}" == "default" ]]; then
+          TUNNEL_MODE="default"; TUNNEL_VAL="$DEFAULT_TUNNEL"; changed=1
+        elif [[ "$val" =~ ^[0-9]+(ms|s|m|h|d)$ ]]; then
+          TUNNEL_MODE="custom"; TUNNEL_VAL="$val"; changed=1
+        else
+          echo -e "${RED}[!] Invalid duration format (use e.g. 30m, 1h).${NC}"; pause; continue
+        fi
+        ;;
+      3)
+        read -r -p "New client-fin/server-fin timeout e.g. 15s, 30s (or 'default', Enter to go back): " val
+        [[ -z "$val" ]] && continue
+        if [[ "${val,,}" == "default" ]]; then
+          FIN_MODE="default"; FIN_VAL="$DEFAULT_FIN"; changed=1
+        elif [[ "$val" =~ ^[0-9]+(ms|s|m|h|d)$ ]]; then
+          FIN_MODE="custom"; FIN_VAL="$val"; changed=1
+        else
+          echo -e "${RED}[!] Invalid duration format (use e.g. 15s, 30s).${NC}"; pause; continue
+        fi
+        ;;
+      4)
+        MAXCONN_MODE="default"; MAXCONN_VAL="$DEFAULT_MAXCONN"
+        TUNNEL_MODE="default"; TUNNEL_VAL="$DEFAULT_TUNNEL"
+        FIN_MODE="default"; FIN_VAL="$DEFAULT_FIN"
+        changed=1
+        ;;
+      0|"") return 0 ;;
+      *) echo -e "${RED}Invalid choice.${NC}"; sleep 0.6; continue ;;
+    esac
+
+    if (( changed == 1 )); then
+      local tmp_bak="/tmp/haproxy.cfg.tune.$$"
+      cp "$CFG" "$tmp_bak"
+      backup_cfg
+      write_managed_cfg
+      if validate_and_reload "$tmp_bak"; then
+        save_tuning_state
+      fi
+      rm -f "$tmp_bak"
+      pause
+    fi
+  done
+}
+
 features_menu() {
   if ! is_installed; then
     echo -e "${YELLOW}[!] Run option 1 (Install & Update) first.${NC}"
@@ -965,13 +1138,15 @@ features_menu() {
     header "Optional Features"
     echo -e "  ${YELLOW}1)${NC} Web Stats Dashboard"
     echo -e "  ${YELLOW}2)${NC} BBR & TCP Sysctl Tuning"
+    echo -e "  ${YELLOW}3)${NC} HAProxy Tuning Parameters"
     echo ""
     echo -e "  ${DIM}0) Back  (or press Enter)${NC}"
     echo ""
-    read_key "${CYAN}Select [0-2]: ${NC}"
+    read_key "${CYAN}Select [0-3]: ${NC}"
     case "$REPLY" in
       1) toggle_web_stats; pause ;;
       2) toggle_bbr; pause ;;
+      3) edit_tuning_params ;;
       0|"") return 0 ;;
       *) echo -e "${RED}Invalid choice.${NC}"; sleep 0.6 ;;
     esac
@@ -1042,7 +1217,7 @@ uninstall_haproxy() {
     read -r -p "Also remove haproxy package and CLI binaries? [y/N]: " ans2
     if [[ "${ans2,,}" == "y" ]]; then
       DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq haproxy
-      rm -f "$LIMITS_DROPIN" "$INSTALL_BIN" "$ALIAS_BIN"
+      rm -f "$LIMITS_DROPIN" "$INSTALL_BIN" "$ALIAS_BIN" "$STATE_FILE"
       systemctl daemon-reload
       echo -e "${GREEN}[+] HAProxy and CLI removed.${NC}"
     fi
@@ -1053,6 +1228,10 @@ uninstall_haproxy() {
 # Main Menu Loop
 # ------------------------------------------------------------------------------
 require_root
+if [[ "${1:-}" == "--post-update" ]]; then
+  install_and_update --post-update
+  pause
+fi
 while true; do
   clear 2>/dev/null || true
   st_badge="${RED}${BOLD}stopped${NC}"

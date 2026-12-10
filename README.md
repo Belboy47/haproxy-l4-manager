@@ -4,11 +4,12 @@ An interactive, zero-dependency Bash CLI for managing **HAProxy Layer-4 (`mode t
 
 ## Features
 
-- **Named connections & unified management**: Name every L4 connection on creation (legacy unnamed configs auto-migrate using the port number), then select any connection in **Manage Connections** to view live HAProxy + kernel socket stats, persistently stop/start (survives reboots via HAProxy `disabled`), restart/recycle sessions, rename, configure failover backups, set a custom destination port, toggle PROXY protocol v2, override source-IP pinning, or remove it.
-- **Instant single-key TUI**: Press menu numbers directly without hitting Enter; press Enter/Esc/`0` to step back.
-- **One-step Install & Update**: Installs/updates HAProxy and the CLI (`haproxy-l4-manager` + `haman` alias), enables BBR + `fq` + `ip_nonlocal_bind` automatically, and preserves/migrates existing connections.
+- **Zero-copy L4 forwarding**: Configures `mode tcp`, `option splice-auto`, `option tcpka`, and automatic CPU thread scaling (`nbthread $(nproc)`).
+- **Zero-prompt Install & Update**: Installs or updates HAProxy and the CLI (`haproxy-l4-manager` + `haman` alias), enables BBR + `fq` + `ip_nonlocal_bind` automatically, preserves existing port blocks, and **auto-relaunches** into the new version after an update.
+- **Named connections & instant single-key TUI**: Name every connection when adding it, navigate menus with a single keypress (no Enter needed), and step back with Enter/Esc. Legacy unnamed blocks auto-migrate using their port number as the name.
+- **Unified Manage Connections hub**: Select any connection by name to view live HAProxy + kernel socket stats, persistently stop/start (survives reboots), restart & recycle active sessions, rename, configure failover backups, override destination ports or source IP pinning, toggle PROXY protocol v2, or remove it.
 - **Automatic source-IP pinning**: Detects local-to-remote IP pairs across any tunnel or point-to-point interface and automatically pins the matching local source IP for every added forward.
-- **Half-close socket hardening**: Sets `timeout client-fin 30s` and `timeout server-fin 30s` alongside `timeout tunnel 1h`, preventing `CLOSE-WAIT` / `FIN-WAIT-2` socket accumulation when backend services restart.
+- **Smart default vs. custom tuning**: Tracks `maxconn`, `timeout tunnel`, and `timeout client-fin / server-fin` in `/etc/haproxy/.haproxy-l4-manager.state`. Untouched defaults automatically adopt newer release defaults on upgrade, while custom overrides in **Optional Features** are preserved across updates.
 - **Safe zero-downtime reloads**: Every change is backed up to `/etc/haproxy/backups/`, validated with `haproxy -c -f`, and rolled back automatically if validation fails.
 
 ## Quick Start
@@ -38,6 +39,7 @@ sudo haproxy-l4-manager
 | --- | --- | --- |
 | `mode` | `tcp` | Pure L4 forwarding without TLS/HTTP termination |
 | `option splice-auto` | Enabled | Kernel zero-copy TCP splicing between sockets |
+| `maxconn` | `32768` | Global concurrent connection limit |
 | `timeout connect` | `5s` | Fast backend connection failure detection |
 | `timeout client` / `server` | `5m` | Standard inactivity timeout |
 | `timeout client-fin` / `server-fin` | `30s` | Reaps half-closed sockets quickly after backend restarts |
